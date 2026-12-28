@@ -6,22 +6,23 @@ use cctk::{
     cosmic_protocols::workspace::v2::client::zcosmic_workspace_handle_v2,
     sctk::reexports::{
         calloop::channel::SyncSender,
-        protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
-            self, ExtWorkspaceHandleV1,
+        protocols::ext::{
+            foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            workspace::v1::client::ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
         },
     },
     toplevel_info::ToplevelInfo,
-    wayland_client::protocol::wl_output::WlOutput,
+    wayland_client::{Proxy, backend::ObjectId, protocol::wl_output::WlOutput},
     workspace::Workspace,
 };
 use cosmic::{
     Element, Task, Theme, app,
-    applet::{cosmic_panel_config::PanelAnchor, padded_control},
+    applet::{cosmic_panel_config::PanelAnchor, menu_button, padded_control},
     cosmic_config::{Config, CosmicConfigEntry},
     cosmic_theme::palette::{IntoColor, Oklab, Srgb, Srgba},
     desktop::{IconSourceExt, fde},
     iced::core::{
-        Background, Border, Color, Rectangle, Size,
+        Background, Border, Clipboard, Color, Rectangle, Shell, Size,
         layout::{self as iced_layout, Layout as IcedLayout},
         renderer, svg,
         widget::{Tree, Widget},
@@ -37,7 +38,13 @@ use cosmic::{
     scroll::DiscreteScrollState,
     surface, theme,
     theme::Container as ContainerClass,
-    widget::{Id, autosize, container, divider, dropdown::popup_dropdown, mouse_area, toggler},
+    widget::{
+        DndSource, Id, autosize, container, divider, dnd_destination,
+        dropdown::popup_dropdown,
+        mouse_area,
+        rectangle_tracker::{self, RectangleTracker, RectangleUpdate},
+        toggler,
+    },
 };
 
 use crate::{
@@ -60,6 +67,23 @@ use std::{
 };
 
 static AUTOSIZE_MAIN_ID: LazyLock<Id> = LazyLock::new(|| Id::new("autosize-main"));
+const WINDOW_LIST_ICON_SIZE: f32 = 20.0;
+
+/// Mime type of an app icon dragged between workspaces. Only this applet
+/// accepts it; the applet keeps track of which icon is being dragged.
+const DRAGGED_ICON_MIME: &str = "application/x-io.github.crocodile.workspace-icons.app-icon";
+
+struct DraggedIcon;
+
+impl cosmic::iced::clipboard::mime::AsMimeTypes for DraggedIcon {
+    fn available(&self) -> Cow<'static, [String]> {
+        Cow::Owned(vec![DRAGGED_ICON_MIME.to_owned()])
+    }
+
+    fn as_bytes(&self, mime_type: &str) -> Option<Cow<'static, [u8]>> {
+        (mime_type == DRAGGED_ICON_MIME).then_some(Cow::Borrowed(&[]))
+    }
+}
 
 #[cfg(test)]
 #[path = "workspace_layout_tests.rs"]
@@ -567,6 +591,98 @@ impl<Message> Widget<Message, Theme, cosmic::Renderer> for HoverSwitch<'_, Messa
             viewport,
         );
     }
+
+    // Both trees get every event, but only the drawn one sees the cursor: clicks
+    // land on what is visible, and the hidden tree notices that the cursor left
+    // (so a tooltip opened from it closes).
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: IcedLayout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let hovered = cursor.is_over(layout.bounds());
+        let mut layouts = layout.children();
+        let (normal_layout, hovered_layout) = (
+            layouts
+                .next()
+                .expect("hover switch should have a normal layout"),
+            layouts
+                .next()
+                .expect("hover switch should have a hovered layout"),
+        );
+        let (normal_cursor, hovered_cursor) = if hovered {
+            (mouse::Cursor::Unavailable, cursor)
+        } else {
+            (cursor, mouse::Cursor::Unavailable)
+        };
+        let (normal_tree, hovered_tree) = tree.children.split_at_mut(1);
+        // The hidden tree goes first, so it closes its tooltip before the drawn
+        // tree opens one in the same shared surface.
+        let mut children = [
+            (
+                &mut self.normal,
+                &mut normal_tree[0],
+                normal_layout,
+                normal_cursor,
+            ),
+            (
+                &mut self.hovered,
+                &mut hovered_tree[0],
+                hovered_layout,
+                hovered_cursor,
+            ),
+        ];
+        if !hovered {
+            children.reverse();
+        }
+
+        for (child, child_tree, child_layout, child_cursor) in children {
+            child.as_widget_mut().update(
+                child_tree,
+                event,
+                child_layout,
+                child_cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: IcedLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let child_index = usize::from(cursor.is_over(layout.bounds()));
+        let child_layout = layout
+            .children()
+            .nth(child_index)
+            .expect("hover switch should have normal and hovered layouts");
+        let child = if child_index == 1 {
+            &self.hovered
+        } else {
+            &self.normal
+        };
+
+        child.as_widget().mouse_interaction(
+            &tree.children[child_index],
+            child_layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
 }
 
 fn hover_switch<'a, Message: 'a>(
@@ -593,6 +709,16 @@ struct IcedWorkspacesApplet {
     config: WorkspacesAppletConfig,
     config_helper: Option<Config>,
     popup: Option<window::Id>,
+    /// Popup listing the windows behind a grouped app icon.
+    window_list: Option<(window::Id, AppIconId)>,
+    rectangle_tracker: Option<RectangleTracker<AppIconId>>,
+    icon_rectangles: HashMap<AppIconId, Rectangle>,
+    /// App icon pressed and not yet released; a click needs both on one icon.
+    pressed_icon: Option<AppIconId>,
+    /// App icon being dragged to another workspace.
+    dragged_icon: Option<AppIconId>,
+    /// Workspace under a dragged icon, highlighted as the drop target.
+    drop_target: Option<ObjectId>,
 }
 
 struct AppMetadata {
@@ -605,12 +731,16 @@ struct WorkspaceApp<'a> {
     metadata: &'a AppMetadata,
     minimized_titles: Vec<&'a str>,
     windows: Vec<WorkspaceWindowState>,
+    /// Window handles, in the same order as `windows`.
+    handles: Vec<&'a ExtForeignToplevelHandleV1>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkspaceWindowState {
     minimized: bool,
     maximized: bool,
+    /// Dragged to another workspace, but not dropped yet.
+    in_transit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -618,6 +748,53 @@ struct WorkspaceIcon<'a> {
     metadata: &'a AppMetadata,
     minimized: bool,
     maximized: bool,
+    /// All its windows are being dragged, so it is drawn dimmed.
+    in_transit: bool,
+    /// What a click on the icon acts on, when focusing windows from icons.
+    target: Option<IconTarget<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct IconTarget<'a> {
+    app_id: &'a str,
+    /// Set when the icon stands for one window instead of all the app's windows.
+    window: Option<&'a ExtForeignToplevelHandleV1>,
+    /// Windows behind the icon, shown as "×N" in its tooltip.
+    window_count: usize,
+}
+
+/// The app name, with "×N" when it has more than one window.
+fn app_summary(name: &str, window_count: usize) -> String {
+    if window_count > 1 {
+        format!("{name} ×{window_count}")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Identifies an app icon across updates, for clicks and popup anchoring.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AppIconId {
+    workspace: ObjectId,
+    app_id: String,
+    window: Option<ObjectId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowClick {
+    Activate,
+    Minimize,
+}
+
+/// Like a taskbar: a click minimizes the focused window and focuses any other.
+fn window_click(state: &HashSet<zcosmic_toplevel_handle_v1::State>) -> WindowClick {
+    if state.contains(&zcosmic_toplevel_handle_v1::State::Activated)
+        && !state.contains(&zcosmic_toplevel_handle_v1::State::Minimized)
+    {
+        WindowClick::Minimize
+    } else {
+        WindowClick::Activate
+    }
 }
 
 impl WorkspaceApp<'_> {
@@ -639,6 +816,10 @@ impl WorkspaceApp<'_> {
     fn has_maximized(&self) -> bool {
         self.windows.iter().any(|window| window.maximized)
     }
+
+    fn all_in_transit(&self) -> bool {
+        !self.windows.is_empty() && self.windows.iter().all(|window| window.in_transit)
+    }
 }
 
 fn display_icons<'a>(
@@ -651,16 +832,31 @@ fn display_icons<'a>(
                 metadata: app.metadata,
                 minimized: app.all_minimized(),
                 maximized: app.has_maximized(),
+                in_transit: app.all_in_transit(),
+                target: Some(IconTarget {
+                    app_id: app.app_id,
+                    window: None,
+                    window_count: app.window_count(),
+                }),
             })
             .collect()
     } else {
         apps.iter()
             .flat_map(|app| {
-                app.windows.iter().map(|window| WorkspaceIcon {
-                    metadata: app.metadata,
-                    minimized: window.minimized,
-                    maximized: window.maximized,
-                })
+                app.windows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, window)| WorkspaceIcon {
+                        metadata: app.metadata,
+                        minimized: window.minimized,
+                        maximized: window.maximized,
+                        in_transit: window.in_transit,
+                        target: app.handles.get(index).map(|handle| IconTarget {
+                            app_id: app.app_id,
+                            window: Some(*handle),
+                            window_count: 1,
+                        }),
+                    })
             })
             .collect()
     }
@@ -679,13 +875,8 @@ fn workspace_tooltip(apps: &[WorkspaceApp<'_>]) -> String {
     let mut lines = Vec::new();
 
     for app in apps {
-        let window_count = app.window_count();
         let minimized_count = app.minimized_count();
-        let summary = if window_count > 1 {
-            format!("{} ×{window_count}", app.metadata.name)
-        } else {
-            app.metadata.name.clone()
-        };
+        let summary = app_summary(&app.metadata.name, app.window_count());
         if app.all_minimized() {
             lines.push(format!("{summary} (minimised)"));
         } else if minimized_count > 0 {
@@ -1315,16 +1506,74 @@ impl IcedWorkspacesApplet {
         }
     }
 
+    /// Whether a window belongs to this workspace on the panel's output.
+    fn toplevel_is_on(&self, toplevel: &ToplevelInfo, workspace: &Workspace) -> bool {
+        toplevel.workspace.contains(&workspace.handle)
+            && self
+                .output
+                .as_ref()
+                .is_none_or(|output| toplevel.output.contains(output))
+    }
+
+    /// Windows behind an app icon, in panel order.
+    fn icon_windows(&self, id: &AppIconId) -> Vec<&ToplevelInfo> {
+        let Some(workspace) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.handle.id() == id.workspace)
+        else {
+            return Vec::new();
+        };
+        self.toplevels
+            .iter()
+            .filter(|toplevel| {
+                toplevel.app_id == id.app_id
+                    && self.toplevel_is_on(toplevel, workspace)
+                    && id
+                        .window
+                        .as_ref()
+                        .is_none_or(|window| toplevel.foreign_toplevel.id() == *window)
+            })
+            .collect()
+    }
+
+    /// Apps on a workspace, with the windows of a dragged icon marked as in transit.
     fn apps_for_workspace(&self, workspace: &Workspace) -> Vec<WorkspaceApp<'_>> {
+        self.workspace_apps(workspace, false)
+    }
+
+    /// Apps drawn on a workspace's pill. While an icon is dragged over another
+    /// workspace, that pill also shows the icon's windows, as a preview of the
+    /// drop, the way the dock shows where a dragged app will land.
+    fn displayed_apps(&self, workspace: &Workspace) -> Vec<WorkspaceApp<'_>> {
+        let previewed = self.drop_preview_workspace() == Some(workspace.handle.id());
+        self.workspace_apps(workspace, previewed)
+    }
+
+    /// Workspace that would receive the dragged icon's windows if dropped now.
+    fn drop_preview_workspace(&self) -> Option<ObjectId> {
+        let dragged = self.dragged_icon.as_ref()?;
+        self.drop_target
+            .clone()
+            .filter(|target| *target != dragged.workspace)
+    }
+
+    fn workspace_apps(&self, workspace: &Workspace, with_dragged: bool) -> Vec<WorkspaceApp<'_>> {
+        let dragged_windows = self
+            .dragged_icon
+            .as_ref()
+            .map(|icon| {
+                self.icon_windows(icon)
+                    .into_iter()
+                    .map(|window| window.foreign_toplevel.id())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let mut apps = Vec::<WorkspaceApp<'_>>::new();
 
         for toplevel in &self.toplevels {
-            if !toplevel.workspace.contains(&workspace.handle) {
-                continue;
-            }
-            if let Some(output) = self.output.as_ref()
-                && !toplevel.output.contains(output)
-            {
+            let in_transit = dragged_windows.contains(&toplevel.foreign_toplevel.id());
+            if !self.toplevel_is_on(toplevel, workspace) && !(with_dragged && in_transit) {
                 continue;
             }
             let Some(metadata) = self.app_metadata.get(&toplevel.app_id) else {
@@ -1341,7 +1590,9 @@ impl IcedWorkspacesApplet {
                 app.windows.push(WorkspaceWindowState {
                     minimized,
                     maximized,
+                    in_transit,
                 });
+                app.handles.push(&toplevel.foreign_toplevel);
                 if minimized {
                     app.minimized_titles.push(&toplevel.title);
                 }
@@ -1356,7 +1607,9 @@ impl IcedWorkspacesApplet {
                     windows: vec![WorkspaceWindowState {
                         minimized,
                         maximized,
+                        in_transit,
                     }],
+                    handles: vec![&toplevel.foreign_toplevel],
                 });
             }
         }
@@ -1364,19 +1617,214 @@ impl IcedWorkspacesApplet {
         apps
     }
 
+    fn send_window_click(&mut self, handle: ExtForeignToplevelHandleV1, click: WindowClick) {
+        if let Some(tx) = self.workspace_tx.as_mut() {
+            let _ = tx.try_send(match click {
+                WindowClick::Activate => WorkspaceEvent::ActivateToplevel(handle),
+                WindowClick::Minimize => WorkspaceEvent::MinimizeToplevel(handle),
+            });
+        }
+    }
+
+    /// Moves the windows behind an icon to another workspace on this output.
+    fn move_icon_windows(&mut self, icon: &AppIconId, workspace: &ObjectId) {
+        if icon.workspace == *workspace {
+            return;
+        }
+        let Some(target) = self
+            .workspaces
+            .iter()
+            .find(|candidate| candidate.handle.id() == *workspace)
+            .map(|candidate| candidate.handle.clone())
+        else {
+            return;
+        };
+        let windows = self
+            .icon_windows(icon)
+            .into_iter()
+            .map(|window| window.foreign_toplevel.clone())
+            .collect::<Vec<_>>();
+        if let Some(tx) = self.workspace_tx.as_mut() {
+            for window in windows {
+                let _ = tx.try_send(WorkspaceEvent::MoveToplevel(window, target.clone()));
+            }
+        }
+    }
+
+    fn close_window_list(&mut self) -> app::Task<Message> {
+        match self.window_list.take() {
+            Some((popup, _)) => surface::surface_task(surface::action::destroy_popup(popup)),
+            None => Task::none(),
+        }
+    }
+
+    /// Opens the window list under an icon, or closes it if it is already open there.
+    fn toggle_window_list(&mut self, id: AppIconId) -> app::Task<Message> {
+        let was_open_here = self
+            .window_list
+            .as_ref()
+            .is_some_and(|(_, open)| *open == id);
+        let mut tasks = vec![self.close_window_list()];
+        if let Some(popup) = self.popup.take() {
+            tasks.push(surface::surface_task(surface::action::destroy_popup(popup)));
+        }
+        if was_open_here {
+            return Task::batch(tasks);
+        }
+
+        let anchor = self.icon_rectangles.get(&id).copied();
+        tasks.push(surface::surface_task(surface::action::app_popup(
+            |_| Default::default(),
+            move |app: &mut Self| {
+                let popup = window::Id::unique();
+                app.window_list = Some((popup, id.clone()));
+                let mut settings = app.core.applet.get_popup_settings(
+                    app.core.main_window_id().unwrap(),
+                    popup,
+                    None,
+                    None,
+                    None,
+                );
+                if let Some(anchor) = anchor {
+                    settings.positioner.anchor_rect = Rectangle {
+                        x: anchor.x.round() as i32,
+                        y: anchor.y.round() as i32,
+                        width: anchor.width.round() as i32,
+                        height: anchor.height.round() as i32,
+                    };
+                }
+                settings
+            },
+            None,
+        )));
+        Task::batch(tasks)
+    }
+
+    fn window_list_view(&self, id: &AppIconId) -> Element<'_, Message> {
+        let spacing = theme::active().cosmic().spacing;
+        let Some(metadata) = self.app_metadata.get(&id.app_id) else {
+            return self.core.applet.popup_container(column![]).into();
+        };
+        let rows = self.icon_windows(id).into_iter().map(|window| {
+            let activated = window
+                .state
+                .contains(&zcosmic_toplevel_handle_v1::State::Activated);
+            let minimized = window
+                .state
+                .contains(&zcosmic_toplevel_handle_v1::State::Minimized);
+            let title = match window.title.trim() {
+                "" => metadata.name.as_str(),
+                title => title,
+            };
+            let mut text = self
+                .core
+                .applet
+                .text(title.to_owned())
+                .size(14)
+                .wrapping(cosmic::iced::core::text::Wrapping::None);
+            if activated {
+                text = text.font(cosmic::font::bold());
+            }
+            let content = row![
+                self.app_icon(
+                    metadata,
+                    WINDOW_LIST_ICON_SIZE,
+                    minimized,
+                    false,
+                    WINDOW_LIST_ICON_SIZE,
+                ),
+                text
+            ]
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center);
+            Element::from(
+                menu_button(content)
+                    .on_press(Message::WindowChosen(window.foreign_toplevel.clone())),
+            )
+        });
+
+        self.core
+            .applet
+            .popup_container(column(rows).padding([spacing.space_xxs, 0]))
+            .into()
+    }
+
+    /// Lets an icon focus its windows instead of switching workspace, or be
+    /// dragged to another workspace, when enabled. The icon then gets its own
+    /// tooltip, like the dock.
+    fn clickable_icon<'a>(
+        &'a self,
+        workspace: &Workspace,
+        icon: &WorkspaceIcon<'_>,
+        element: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let Some(target) = icon.target.filter(|_| self.config.focus_windows_from_icons) else {
+            return element;
+        };
+        let id = AppIconId {
+            workspace: workspace.handle.id(),
+            app_id: target.app_id.to_owned(),
+            window: target.window.map(Proxy::id),
+        };
+        // Clicks act on release, so starting a drag does not also focus or
+        // minimize, and only when the press started on the same icon. The mouse
+        // area captures the press, so the workspace button ignores it.
+        let element = mouse_area(element)
+            .on_press(Message::AppIconPressed(id.clone()))
+            .on_release(Message::AppIconReleased(id.clone()));
+        let drag_icon = icon.metadata.icon_source.as_cosmic_icon();
+        let drag_icon_size = self.app_icon_size().round() as u16;
+        // Keep the automatic id: the tree carries it across rebuilds. A named id
+        // would be shared by the normal and hovered copies of the pill, and the
+        // runtime would hand the saved state to only one of them.
+        //
+        // TODO(cosmic-panel): the panel does not show the drag icon of its
+        // applets (the dock's is missing too), so nothing follows the cursor
+        // yet (pop-os/cosmic-panel#724). The icon is set anyway, to appear
+        // once the panel is fixed; meanwhile the pill under the cursor
+        // previews the drop (see `displayed_apps`).
+        let mut element = DndSource::new(element)
+            .drag_content(|| DraggedIcon)
+            .drag_icon(move |offset| {
+                let icon: Element<'static, ()> = cosmic::widget::icon(drag_icon.clone())
+                    .size(drag_icon_size)
+                    .into();
+                // The runtime wraps the icon in a container, which takes the
+                // icon's tag, so the icon's own state goes at the root.
+                let state = icon.as_widget().state();
+                (icon, state, offset)
+            })
+            .on_start(Some(Message::IconDragStarted(id.clone())))
+            .on_cancel(Some(Message::IconDragEnded))
+            .on_finish(Some(Message::IconDragEnded));
+        // Name the surface the drag starts from. Otherwise the runtime searches
+        // the widgets for it whenever a tooltip is open, the hover switch hides
+        // its children from that search, and the drag never starts.
+        if let Some(window) = self.core.main_window_id() {
+            element = element.window(window);
+        }
+        let icon = self.core.applet.applet_tooltip(
+            element,
+            app_summary(&icon.metadata.name, target.window_count),
+            self.popup.is_some() || self.window_list.is_some(),
+            Message::Surface,
+            None,
+        );
+        match self.rectangle_tracker.as_ref() {
+            Some(tracker) => tracker.container(id, icon).into(),
+            None => icon.into(),
+        }
+    }
+
     fn app_icon(
         &self,
         metadata: &AppMetadata,
         icon_size: f32,
-        minimized: bool,
+        dimmed: bool,
         maximized: bool,
         slot_size: f32,
     ) -> Element<'_, Message> {
-        let opacity = if minimized {
-            MINIMIZED_ICON_OPACITY
-        } else {
-            1.0
-        };
+        let opacity = if dimmed { MINIMIZED_ICON_OPACITY } else { 1.0 };
         let handle = metadata.icon_source.as_cosmic_icon();
         let symbolic = handle.symbolic;
 
@@ -1458,13 +1906,14 @@ impl IcedWorkspacesApplet {
             .take(visible_icon_count)
             .zip(self.visible_icon_slot_sizes(icons))
             .map(|(icon, slot_size)| {
-                self.app_icon(
+                let element = self.app_icon(
                     icon.metadata,
                     icon_size,
-                    self.config.dim_minimized_window_icons && icon.minimized,
+                    icon.in_transit || (self.config.dim_minimized_window_icons && icon.minimized),
                     self.config.highlight_maximized_window_icons && icon.maximized,
                     slot_size,
-                )
+                );
+                self.clickable_icon(workspace, icon, element)
             })
             .collect::<Vec<_>>();
         if overflow_count > 0 {
@@ -1717,16 +2166,18 @@ mod tests {
     use super::{
         APP_GROUP_LEADING_PADDING, APP_GROUP_TRAILING_PADDING, APP_ICON_SPACING, AppMetadata,
         Background, Color, IcedWorkspacesApplet, Layout, MAX_PILL_BORDER_WIDTH,
-        MIN_PILL_BORDER_WIDTH, Theme, URGENT_FILLED_BORDER_WIDTH, WORKSPACE_CONTENT_PADDING,
-        WORKSPACE_CONTENT_SPACING, WORKSPACE_LIST_EDGE_PADDING, PillStyleSelection, WorkspaceApp,
-        WorkspaceIndicator, WorkspaceWindowState, app_group_leading_padding, display_icons,
-        inactive_pill_brightness_percent, inactive_pill_color, informative_titles,
-        occupied_number_section_major_size, oriented_padding, pill_border_width,
-        pill_spacing_percent, should_retain_toplevel_placement, visible_icon_counts,
-        visible_icon_limit, workspace_cutout_svg, workspace_edge_padding, workspace_indicator,
-        workspace_list_padding, workspace_major_size, workspace_number_font_size,
-        workspace_overflow_size, workspace_overview_command, workspace_pill_radii,
-        show_empty_workspace_dot, workspace_symbol_is_cutout, workspace_tooltip,
+        MIN_PILL_BORDER_WIDTH, PillStyleSelection, Theme, URGENT_FILLED_BORDER_WIDTH,
+        WORKSPACE_CONTENT_PADDING, WORKSPACE_CONTENT_SPACING, WORKSPACE_LIST_EDGE_PADDING,
+        WindowClick, WorkspaceApp, WorkspaceIndicator, WorkspaceWindowState,
+        app_group_leading_padding, app_summary, display_icons, inactive_pill_brightness_percent,
+        inactive_pill_color, informative_titles, occupied_number_section_major_size,
+        oriented_padding, pill_border_width, pill_spacing_percent,
+        should_retain_toplevel_placement, show_empty_workspace_dot, visible_icon_counts,
+        visible_icon_limit, window_click, workspace_cutout_svg, workspace_edge_padding,
+        workspace_indicator, workspace_list_padding, workspace_major_size,
+        workspace_number_font_size, workspace_overflow_size, workspace_overview_command,
+        workspace_pill_radii, workspace_symbol_is_cutout, workspace_tooltip,
+        zcosmic_toplevel_handle_v1,
     };
 
     const TEST_OUTLINED_BORDER_WIDTH: f32 = 2.0;
@@ -1903,7 +2354,104 @@ mod tests {
             metadata,
             minimized_titles: Vec::new(),
             windows,
+            handles: Vec::new(),
         }
+    }
+
+    #[test]
+    fn clicking_the_focused_window_minimizes_it() {
+        use zcosmic_toplevel_handle_v1::State;
+
+        let click = |states: &[State]| window_click(&states.iter().copied().collect());
+
+        assert_eq!(click(&[State::Activated]), WindowClick::Minimize);
+        assert_eq!(
+            click(&[State::Activated, State::Maximized]),
+            WindowClick::Minimize
+        );
+        assert_eq!(click(&[]), WindowClick::Activate);
+        assert_eq!(click(&[State::Minimized]), WindowClick::Activate);
+        assert_eq!(
+            click(&[State::Activated, State::Minimized]),
+            WindowClick::Activate
+        );
+    }
+
+    #[test]
+    fn grouped_icons_target_the_whole_app() {
+        let metadata = test_metadata("Browser");
+        let apps = [test_app(
+            "browser",
+            &metadata,
+            vec![
+                WorkspaceWindowState {
+                    minimized: false,
+                    maximized: false,
+                    in_transit: false,
+                },
+                WorkspaceWindowState {
+                    minimized: false,
+                    maximized: false,
+                    in_transit: false,
+                },
+            ],
+        )];
+
+        let icons = display_icons(&apps, true);
+
+        let target = icons[0].target.expect("grouped icon target");
+        assert_eq!(target.app_id, "browser");
+        assert!(target.window.is_none());
+        assert_eq!(target.window_count, 2);
+    }
+
+    #[test]
+    fn icons_dim_only_when_all_their_windows_are_dragged() {
+        let window = |in_transit| WorkspaceWindowState {
+            minimized: false,
+            maximized: false,
+            in_transit,
+        };
+        let metadata = test_metadata("Browser");
+        // One window was already here; the other is previewed from a drag.
+        let mixed = [test_app(
+            "browser",
+            &metadata,
+            vec![window(false), window(true)],
+        )];
+        let dragged = [test_app(
+            "browser",
+            &metadata,
+            vec![window(true), window(true)],
+        )];
+
+        assert!(!display_icons(&mixed, true)[0].in_transit);
+        assert!(display_icons(&dragged, true)[0].in_transit);
+        let per_window = display_icons(&mixed, false);
+        assert!(!per_window[0].in_transit);
+        assert!(per_window[1].in_transit);
+    }
+
+    #[test]
+    fn summarizes_an_app_with_its_window_count() {
+        assert_eq!(app_summary("Brave", 2), "Brave ×2");
+        assert_eq!(app_summary("COSMIC Terminal", 1), "COSMIC Terminal");
+    }
+
+    #[test]
+    fn expanded_icons_without_window_handles_have_no_target() {
+        let metadata = test_metadata("Browser");
+        let apps = [test_app(
+            "browser",
+            &metadata,
+            vec![WorkspaceWindowState {
+                minimized: false,
+                maximized: false,
+                in_transit: false,
+            }],
+        )];
+
+        assert!(display_icons(&apps, false)[0].target.is_none());
     }
 
     fn test_metadata(name: &str) -> AppMetadata {
@@ -1923,10 +2471,12 @@ mod tests {
                 WorkspaceWindowState {
                     minimized: true,
                     maximized: false,
+                    in_transit: false,
                 },
                 WorkspaceWindowState {
                     minimized: false,
                     maximized: true,
+                    in_transit: false,
                 },
             ],
         )];
@@ -1950,10 +2500,12 @@ mod tests {
                     WorkspaceWindowState {
                         minimized: true,
                         maximized: false,
+                        in_transit: false,
                     },
                     WorkspaceWindowState {
                         minimized: false,
                         maximized: true,
+                        in_transit: false,
                     },
                 ],
             ),
@@ -1963,6 +2515,7 @@ mod tests {
                 vec![WorkspaceWindowState {
                     minimized: false,
                     maximized: false,
+                    in_transit: false,
                 }],
             ),
         ];
@@ -2003,10 +2556,12 @@ mod tests {
                 WorkspaceWindowState {
                     minimized: false,
                     maximized: false,
+                    in_transit: false,
                 },
                 WorkspaceWindowState {
                     minimized: false,
                     maximized: false,
+                    in_transit: false,
                 },
             ],
         )];
@@ -2961,6 +3516,17 @@ mod tests {
 enum Message {
     WorkspaceUpdate(WorkspacesUpdate),
     WorkspacePressed(ExtWorkspaceHandleV1),
+    AppIconPressed(AppIconId),
+    AppIconReleased(AppIconId),
+    IconDragStarted(AppIconId),
+    IconDragEnded,
+    /// The pointer acts on the applet again, so no drag is in progress.
+    PointerReturned,
+    DropTargetEntered(ObjectId),
+    DropTargetLeft(ObjectId),
+    IconDropped(ObjectId),
+    WindowChosen(ExtForeignToplevelHandleV1),
+    IconRectangle(RectangleUpdate<AppIconId>),
     WheelScrolled(ScrollDelta),
     WorkspaceOverview,
     TogglePopup,
@@ -2969,6 +3535,7 @@ enum Message {
     HighlightMaximizedWindowIcons(bool),
     ShowOneIconPerApplication(bool),
     ShowWorkspaceNumbers(bool),
+    FocusWindowsFromIcons(bool),
     MaxVisibleIcons(u8),
     PillStyle(usize),
     PillBorderWidth(u8),
@@ -3018,6 +3585,12 @@ impl cosmic::Application for IcedWorkspacesApplet {
             config,
             config_helper,
             popup: None,
+            window_list: None,
+            rectangle_tracker: None,
+            icon_rectangles: HashMap::new(),
+            pressed_icon: None,
+            dragged_icon: None,
+            drop_target: None,
         };
         app.update_desktop_entries();
 
@@ -3051,6 +3624,21 @@ impl cosmic::Application for IcedWorkspacesApplet {
                     self.toplevels = snapshot.toplevels;
                     self.output = snapshot.output;
                     self.sync_app_metadata();
+
+                    let workspace_ids = self
+                        .workspaces
+                        .iter()
+                        .map(|workspace| workspace.handle.id())
+                        .collect::<HashSet<_>>();
+                    self.icon_rectangles
+                        .retain(|id, _| workspace_ids.contains(&id.workspace));
+                    if self
+                        .window_list
+                        .as_ref()
+                        .is_some_and(|(_, id)| self.icon_windows(id).is_empty())
+                    {
+                        return self.close_window_list();
+                    }
                 }
                 WorkspacesUpdate::Started(tx) => {
                     self.workspace_tx.replace(tx);
@@ -3064,6 +3652,69 @@ impl cosmic::Application for IcedWorkspacesApplet {
                     let _ = tx.try_send(WorkspaceEvent::Activate(id));
                 }
             }
+            Message::AppIconPressed(id) => {
+                self.pressed_icon = Some(id);
+            }
+            Message::AppIconReleased(id) => {
+                if self.pressed_icon.take().as_ref() != Some(&id) {
+                    return Task::none();
+                }
+                let windows = self
+                    .icon_windows(&id)
+                    .into_iter()
+                    .map(|window| (window.foreign_toplevel.clone(), window_click(&window.state)))
+                    .collect::<Vec<_>>();
+                return match windows.as_slice() {
+                    [] => Task::none(),
+                    [(handle, click)] => {
+                        self.send_window_click(handle.clone(), *click);
+                        self.close_window_list()
+                    }
+                    _ => self.toggle_window_list(id),
+                };
+            }
+            Message::IconDragStarted(id) => {
+                self.pressed_icon = None;
+                self.dragged_icon = Some(id);
+                return self.close_window_list();
+            }
+            Message::IconDragEnded | Message::PointerReturned => {
+                self.dragged_icon = None;
+                self.drop_target = None;
+            }
+            Message::DropTargetEntered(workspace) => {
+                self.drop_target = Some(workspace);
+            }
+            Message::DropTargetLeft(workspace) => {
+                if self.drop_target.as_ref() == Some(&workspace) {
+                    self.drop_target = None;
+                }
+            }
+            Message::IconDropped(workspace) => {
+                self.drop_target = None;
+                if let Some(icon) = self.dragged_icon.take() {
+                    self.move_icon_windows(&icon, &workspace);
+                }
+            }
+            Message::WindowChosen(handle) => {
+                if let Some(click) = self
+                    .toplevels
+                    .iter()
+                    .find(|toplevel| toplevel.foreign_toplevel == handle)
+                    .map(|toplevel| window_click(&toplevel.state))
+                {
+                    self.send_window_click(handle, click);
+                }
+                return self.close_window_list();
+            }
+            Message::IconRectangle(update) => match update {
+                RectangleUpdate::Init(tracker) => {
+                    self.rectangle_tracker = Some(tracker);
+                }
+                RectangleUpdate::Rectangle((id, rectangle)) => {
+                    self.icon_rectangles.insert(id, rectangle);
+                }
+            },
             Message::WheelScrolled(delta) => {
                 let discrete_delta = self.scroll.update(delta);
                 if discrete_delta.y != 0
@@ -3087,7 +3738,8 @@ impl cosmic::Application for IcedWorkspacesApplet {
                 launch_workspace_overview();
             }
             Message::TogglePopup => {
-                return if let Some(popup) = self.popup.take() {
+                let close_window_list = self.close_window_list();
+                let toggle_settings = if let Some(popup) = self.popup.take() {
                     surface::surface_task(surface::action::destroy_popup(popup))
                 } else {
                     surface::surface_task(surface::action::app_popup(
@@ -3108,10 +3760,18 @@ impl cosmic::Application for IcedWorkspacesApplet {
                         None,
                     ))
                 };
+                return Task::batch([close_window_list, toggle_settings]);
             }
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
+                }
+                if self
+                    .window_list
+                    .as_ref()
+                    .is_some_and(|(popup, _)| *popup == id)
+                {
+                    self.window_list = None;
                 }
             }
             Message::DimMinimizedWindowIcons(enabled) => {
@@ -3128,6 +3788,10 @@ impl cosmic::Application for IcedWorkspacesApplet {
             }
             Message::ShowWorkspaceNumbers(enabled) => {
                 self.config.show_workspace_numbers = enabled;
+                self.write_config();
+            }
+            Message::FocusWindowsFromIcons(enabled) => {
+                self.config.focus_windows_from_icons = enabled;
                 self.write_config();
             }
             Message::MaxVisibleIcons(limit) => {
@@ -3178,7 +3842,7 @@ impl cosmic::Application for IcedWorkspacesApplet {
         let buttons = self.workspaces[..popup_index].iter().map(|w| {
             let horizontal = self.core.applet.is_horizontal();
             let active = w.state.contains(ext_workspace_handle_v1::State::Active);
-            let apps = self.apps_for_workspace(w);
+            let apps = self.displayed_apps(w);
             let icons = display_icons(&apps, self.config.show_one_icon_per_application);
             let major_size = self.workspace_button_major_size(&icons);
             let (width, height) = if horizontal {
@@ -3187,7 +3851,10 @@ impl cosmic::Application for IcedWorkspacesApplet {
                 (suggested_window_size.0.get() as f32, major_size)
             };
             let has_apps = !icons.is_empty();
-            let normal = self.workspace_pill_visual(w, &icons, width, height, false);
+            // The pointer does not move inside the applet during a drag, so the
+            // drop target is highlighted from the drop events instead.
+            let is_drop_target = self.drop_target.as_ref() == Some(&w.handle.id());
+            let normal = self.workspace_pill_visual(w, &icons, width, height, is_drop_target);
             let hovered = self.workspace_pill_visual(w, &icons, width, height, true);
             let btn = button(hover_switch(normal, hovered))
                 .width(Length::Fixed(width))
@@ -3200,29 +3867,47 @@ impl cosmic::Application for IcedWorkspacesApplet {
                 .padding(0)
                 .class(cosmic::theme::iced::Button::Transparent);
 
-            let workspace_button: Element<'_, Message> = if has_apps {
-                let tooltip = workspace_tooltip(&apps);
-                self.core
-                    .applet
-                    .applet_tooltip(btn, tooltip, false, Message::Surface, None)
-                    .into()
-            } else {
-                let tooltip = if w
-                    .cosmic_state
-                    .contains(zcosmic_workspace_handle_v2::State::Pinned)
-                {
-                    crate::fl!("pinned-empty-workspace", name = w.name.as_str())
+            let workspace_button: Element<'_, Message> =
+                if has_apps && self.config.focus_windows_from_icons {
+                    // Each icon has its own tooltip; tooltips share one surface,
+                    // so the workspace must not add a second one around them.
+                    btn.into()
+                } else if has_apps {
+                    let tooltip = workspace_tooltip(&apps);
+                    self.core
+                        .applet
+                        .applet_tooltip(btn, tooltip, false, Message::Surface, None)
+                        .into()
                 } else {
-                    crate::fl!("empty-workspace", name = w.name.as_str())
+                    let tooltip = if w
+                        .cosmic_state
+                        .contains(zcosmic_workspace_handle_v2::State::Pinned)
+                    {
+                        crate::fl!("pinned-empty-workspace", name = w.name.as_str())
+                    } else {
+                        crate::fl!("empty-workspace", name = w.name.as_str())
+                    };
+                    self.core
+                        .applet
+                        .applet_tooltip(btn, tooltip, false, Message::Surface, None)
+                        .into()
                 };
-                self.core
-                    .applet
-                    .applet_tooltip(btn, tooltip, false, Message::Surface, None)
-                    .into()
-            };
 
-            mouse_area(workspace_button)
-                .on_right_press(Message::TogglePopup)
+            let workspace_button =
+                mouse_area(workspace_button).on_right_press(Message::TogglePopup);
+            if !self.config.focus_windows_from_icons {
+                return workspace_button.into();
+            }
+
+            // Each pill accepts app icons dragged from the other pills.
+            let workspace = w.handle.id();
+            let (entered, left, dropped) = (workspace.clone(), workspace.clone(), workspace);
+            dnd_destination(workspace_button, vec![Cow::Borrowed(DRAGGED_ICON_MIME)])
+                // A stable id keeps the drop target valid while the view is rebuilt.
+                .drag_id(u64::from(w.handle.id().protocol_id()))
+                .on_enter(move |_, _, _| Message::DropTargetEntered(entered.clone()))
+                .on_leave(move || Message::DropTargetLeft(left.clone()))
+                .on_drop(move |_, _| Message::IconDropped(dropped.clone()))
                 .into()
         });
         // TODO if there is a popup_index, create a button with a popup for the remaining workspaces
@@ -3250,24 +3935,49 @@ impl cosmic::Application for IcedWorkspacesApplet {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
-            self.core
-                .watch_config::<WorkspacesAppletConfig>(config::APP_ID)
-                .map(|update| {
-                    for err in update.errors {
-                        tracing::error!(?err, "failed to load workspaces applet config update");
-                    }
-                    Message::ConfigUpdated(update.config)
-                }),
-            workspaces().map(Message::WorkspaceUpdate),
+        // The applet learns that a drag ended only when the icon is dropped on
+        // the applet itself: the panel does not pass on the end of a drag that
+        // ends anywhere else (pop-os/cosmic-panel#712). The pointer reaches the
+        // applet only when no drag is in progress, so, while an icon is
+        // dragged, the pointer entering the applet or releasing a button there
+        // ends the drag.
+        let drag_end = self.dragged_icon.is_some().then(|| {
             event::listen_with(|e, _, _| match e {
-                Mouse(mouse::Event::WheelScrolled { delta }) => Some(Message::WheelScrolled(delta)),
+                Mouse(
+                    mouse::Event::CursorEntered | mouse::Event::ButtonReleased(mouse::Button::Left),
+                ) => Some(Message::PointerReturned),
                 _ => None,
-            }),
-        ])
+            })
+        });
+        Subscription::batch(
+            drag_end.into_iter().chain([
+                self.core
+                    .watch_config::<WorkspacesAppletConfig>(config::APP_ID)
+                    .map(|update| {
+                        for err in update.errors {
+                            tracing::error!(?err, "failed to load workspaces applet config update");
+                        }
+                        Message::ConfigUpdated(update.config)
+                    }),
+                workspaces().map(Message::WorkspaceUpdate),
+                rectangle_tracker::subscription("app-icons")
+                    .map(|(_, update)| Message::IconRectangle(update)),
+                event::listen_with(|e, _, _| match e {
+                    Mouse(mouse::Event::WheelScrolled { delta }) => {
+                        Some(Message::WheelScrolled(delta))
+                    }
+                    _ => None,
+                }),
+            ]),
+        )
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if let Some((popup, icon)) = self.window_list.as_ref()
+            && *popup == id
+        {
+            return self.window_list_view(icon);
+        }
         let spacing = theme::active().cosmic().spacing;
         let selected_pill_style = PillStyleSelection::ALL.iter().position(|style| {
             style.styles() == (self.config.pill_style, self.config.inactive_pill_style)
@@ -3336,6 +4046,13 @@ impl cosmic::Application for IcedWorkspacesApplet {
                 toggler(self.config.show_workspace_numbers)
                     .on_toggle(Message::ShowWorkspaceNumbers)
                     .label(crate::fl!("show-workspace-numbers"))
+                    .text_size(14)
+                    .width(Length::Fill)
+            ),
+            padded_control(
+                toggler(self.config.focus_windows_from_icons)
+                    .on_toggle(Message::FocusWindowsFromIcons)
+                    .label(crate::fl!("focus-windows-from-icons"))
                     .text_size(14)
                     .width(Length::Fill)
             ),
